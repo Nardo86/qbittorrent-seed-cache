@@ -25,6 +25,15 @@ start then reclaimed and copied again from scratch, forever. So:
   (``QBSC_HEALTHCHECK_FAIL_ON_ANOMALY=1``);
 * ``qbittorrent-seed-cache repair-dangling`` diagnoses (and, with
   ``--apply``, repairs) the links.
+
+Refused reclaims
+----------------
+The marker also lists SSD dirs the daemon *refused to reclaim* because a
+bulk copy could not be verified (see :mod:`qbittorrent_seed_cache.safety`):
+the SSD may hold the only copy of those files. Each refusal is logged as
+``ssd.reclaim_refused`` at error level — when it first appears or changes,
+then at most once per ``anomaly_log_interval_sec`` — and the data is left
+in place until an operator fixes the bulk file (or removes the dir by hand).
 """
 
 from __future__ import annotations
@@ -32,12 +41,14 @@ from __future__ import annotations
 import os
 import time
 from collections.abc import Mapping, Set
+from dataclasses import dataclass
 from pathlib import Path
 
 import structlog
 
 from . import recovery
 from .resolver import is_under
+from .safety import Problem
 from .state import StateStore
 
 log = structlog.get_logger(__name__)
@@ -48,6 +59,53 @@ REPAIR_HINT = (
 )
 
 _FIRST_SEEN_PREFIX = "first_seen: "
+
+REFUSAL_HINT = (
+    "the SSD may hold the ONLY copy of these files: make the bulk path a real "
+    "file of the same size (copy the SSD file there), then the next tick "
+    "reclaims normally; never import torrents/ into the library as "
+    "symlinks/hardlinks while the torrent is hot"
+)
+
+
+@dataclass(frozen=True, slots=True)
+class Refusal:
+    """A reclaim of ``<ssd>/<infohash>/`` refused by the safety check."""
+
+    context: str  # orphan | fs_orphan | demote | displace
+    problems: tuple[Problem, ...]
+
+
+class RefusalLog:
+    """Rate-limited ``ssd.reclaim_refused`` error lines, one per infohash.
+
+    Logs at error level when a refusal first appears or its reasons change,
+    then at most once per ``log_interval_sec`` (debug in between) — the
+    condition usually persists for many ticks.
+    """
+
+    def __init__(self, *, log_interval_sec: int) -> None:
+        self._log_interval_sec = log_interval_sec
+        self._last: dict[str, tuple[Refusal, float]] = {}
+
+    def report(self, refused: Mapping[str, Refusal], *, now_ts: float) -> None:
+        for infohash, refusal in sorted(refused.items()):
+            prev = self._last.get(infohash)
+            fields = {
+                "infohash": infohash,
+                "context": refusal.context,
+                "problems": [p.describe() for p in refusal.problems],
+                "action": "nothing retargeted or deleted; data kept on the SSD",
+                "hint": REFUSAL_HINT,
+            }
+            if prev is None or prev[0] != refusal or now_ts - prev[1] >= self._log_interval_sec:
+                log.error("ssd.reclaim_refused", **fields)
+                self._last[infohash] = (refusal, now_ts)
+            else:
+                log.debug("ssd.reclaim_refused", **fields)
+        for infohash in list(self._last):
+            if infohash not in refused:
+                del self._last[infohash]
 
 
 def find_unmapped_links(
@@ -98,21 +156,46 @@ def _read_first_seen(ssd_cache_dir: Path) -> str | None:
     return None
 
 
-def format_marker(unmapped: Mapping[str, list[str]], *, first_seen: str, updated: str) -> str:
+def format_marker(
+    unmapped: Mapping[str, list[str]],
+    *,
+    first_seen: str,
+    updated: str,
+    refused: Mapping[str, Refusal] | None = None,
+) -> str:
     """Human-readable marker body. The first line is the one-line summary."""
+    refused = refused or {}
     n_links = sum(len(v) for v in unmapped.values())
+    summary: list[str] = []
+    if unmapped:
+        summary.append(
+            f"{len(unmapped)} torrent(s), {n_links} symlink(s) point into the SSD "
+            "with no recoverable link->bulk mapping"
+        )
+    if refused:
+        summary.append(
+            f"{len(refused)} SSD dir(s) NOT reclaimed: bulk copy could not be verified"
+        )
     lines = [
-        f"{len(unmapped)} torrent(s), {n_links} symlink(s) point into the SSD "
-        "with no recoverable link->bulk mapping",
+        "; ".join(summary),
         f"{_FIRST_SEEN_PREFIX}{first_seen}",
         f"updated: {updated}",
-        "Restarting the daemon does not fix this. The affected torrents are "
-        "quarantined (never promoted/demoted) until repaired.",
-        f"Next step: {REPAIR_HINT}.",
-        "",
+        "Restarting the daemon does not fix this.",
     ]
-    for infohash in sorted(unmapped):
-        lines.extend(f"{infohash}\t{link}" for link in unmapped[infohash])
+    if unmapped:
+        lines += [
+            "The torrents with a lost mapping are quarantined (never promoted/demoted) "
+            "until repaired.",
+            f"Next step: {REPAIR_HINT}.",
+            "",
+        ]
+        for infohash in sorted(unmapped):
+            lines.extend(f"{infohash}\t{link}" for link in unmapped[infohash])
+    if refused:
+        lines += ["", f"Refused reclaims — {REFUSAL_HINT}.", ""]
+        for infohash in sorted(refused):
+            r = refused[infohash]
+            lines.extend(f"{infohash}\t{r.context}\t{p.describe()}" for p in r.problems)
     return "\n".join(lines) + "\n"
 
 
@@ -138,8 +221,17 @@ class AnomalyReporter:
         *,
         now_ts: float,
         dry_run: bool,
+        refused: Mapping[str, Refusal] | None = None,
     ) -> None:
-        key = frozenset((ih, link) for ih, links in unmapped.items() for link in links)
+        refused = refused or {}
+        key = frozenset(
+            [(ih, link) for ih, links in unmapped.items() for link in links]
+            + [
+                (ih, f"refused:{r.context}:{p.describe()}")
+                for ih, r in refused.items()
+                for p in r.problems
+            ]
+        )
 
         if not key:
             if self._last_key or recovery.has_anomaly(ssd_cache_dir):
@@ -157,21 +249,29 @@ class AnomalyReporter:
         if not dry_run and (changed or not recovery.has_anomaly(ssd_cache_dir)):
             recovery.set_anomaly(
                 ssd_cache_dir,
-                format_marker(unmapped, first_seen=self._first_seen, updated=_iso(now_ts)),
+                format_marker(
+                    unmapped,
+                    first_seen=self._first_seen,
+                    updated=_iso(now_ts),
+                    refused=refused,
+                ),
             )
 
         if changed or now_ts - self._last_log_ts >= self._log_interval_sec:
             log.error(
                 "tick.anomaly_present",
                 torrents=len(unmapped),
-                links=len(key),
-                infohashes=sorted(unmapped)[:20],
+                links=sum(len(v) for v in unmapped.values()),
+                refused_reclaims=len(refused),
+                infohashes=sorted(set(unmapped) | set(refused))[:20],
                 changed=changed,
                 first_seen=self._first_seen,
                 marker=str(ssd_cache_dir / recovery.ANOMALY_MARKER),
-                hint=REPAIR_HINT,
+                hint=REPAIR_HINT if unmapped else REFUSAL_HINT,
             )
             self._last_log_ts = now_ts
         else:
-            log.debug("tick.anomaly_present", torrents=len(unmapped), links=len(key))
+            log.debug(
+                "tick.anomaly_present", torrents=len(unmapped), refused_reclaims=len(refused)
+            )
         self._last_key = key

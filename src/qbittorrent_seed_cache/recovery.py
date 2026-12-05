@@ -77,6 +77,7 @@ PROMOTING_NAME = ".qbsc-promoting.json"
 # Bookkeeping files that live inside an ``<infohash>/`` dir but are not
 # cached payload.
 _INTERNAL_NAMES = frozenset({META_NAME, PROMOTING_NAME})
+INTERNAL_NAMES = _INTERNAL_NAMES
 
 
 @dataclass(frozen=True, slots=True)
@@ -302,19 +303,47 @@ def promotion_intent_path(ssd_cache_dir: Path, infohash: str) -> Path:
     return ssd_cache_dir / infohash / PROMOTING_NAME
 
 
-def write_promotion_intent(ssd_cache_dir: Path, *, infohash: str, started_ts: int) -> None:
+def write_promotion_intent(
+    ssd_cache_dir: Path,
+    *,
+    infohash: str,
+    started_ts: int,
+    bulk_targets: dict[str, str] | None = None,
+) -> None:
     """Mark ``<infohash>/`` as an in-progress promotion (kept if already there).
 
     An existing intent is left untouched so its ``started_ts`` keeps
     measuring the age of the *first* attempt: a promotion that keeps failing
     is eventually reclaimed instead of pinning its partial copy forever.
+
+    ``bulk_targets`` (the ``{link: bulk}`` map being promoted) lets the
+    pre-reclaim safety check verify the files of an interrupted promotion
+    that never got its sidecar.
     """
     dest = promotion_intent_path(ssd_cache_dir, infohash)
     if dest.is_file():
         return
     dest.parent.mkdir(parents=True, exist_ok=True)
-    payload = {"schema_version": 1, "infohash": infohash, "started_ts": started_ts}
+    payload: dict[str, object] = {
+        "schema_version": 1,
+        "infohash": infohash,
+        "started_ts": started_ts,
+    }
+    if bulk_targets:
+        payload["bulk_targets"] = bulk_targets
     _atomic_write_json(dest, payload, fsync=False)
+
+
+def read_promotion_intent_targets(ssd_cache_dir: Path, infohash: str) -> dict[str, str]:
+    """``{link: bulk}`` recorded by the in-progress promotion, or ``{}``."""
+    try:
+        with promotion_intent_path(ssd_cache_dir, infohash).open("r", encoding="utf-8") as fh:
+            raw = json.load(fh).get("bulk_targets") or {}
+    except (OSError, ValueError, AttributeError):
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    return {str(k): str(v) for k, v in raw.items()}
 
 
 def read_promotion_intent_ts(ssd_cache_dir: Path, infohash: str) -> int | None:

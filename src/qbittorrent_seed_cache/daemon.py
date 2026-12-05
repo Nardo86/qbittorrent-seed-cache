@@ -14,21 +14,30 @@ Per-tick flow:
      day are thinned and the DB file vacuumed when mostly free pages.) The `instances` list on each candidate is informational.
   5. Bootstrap tier rows for previously-unknown infohashes from the
      current symlink state (is_hot_on_ssd).
-  6. Cleanup orphans: infohashes with tier='hot' that no longer exist in
-     any instance (probably removed from qB) — retarget their symlinks back
-     to bulk (from the DB row / sidecar) first, then rm the SSD dir and drop
-     the tier row. Retargeting before the rm means a *wrong* reclaim (e.g. a
-     torrent only briefly absent during qB fastresume loading) degrades to a
-     cache miss instead of dangling links + a lost mapping (issue #5).
+  6. Cleanup orphans: infohashes with tier='hot' that are absent from the
+     torrent list of *every* instance (the raw qB snapshots — never the
+     resolved subset: a torrent resolve() skips is still alive) and that no
+     live symlink resolves into — retarget their symlinks back to bulk (from
+     the DB row / sidecar) first, then rm the SSD dir and drop the tier row.
+     Retargeting before the rm means a *wrong* reclaim (e.g. a torrent only
+     briefly absent during qB fastresume loading) degrades to a cache miss
+     instead of dangling links + a lost mapping (issue #5).
+     Every reclaim (orphans, 7 demotions, 7b fs-orphans, 8c displacements)
+     first runs `safety.check_reclaim`: each bulk file must be a regular file
+     outside the SSD with the size of its SSD copy. One failure refuses the
+     reclaim — nothing retargeted or deleted — logged as
+     `ssd.reclaim_refused` (error, rate-limited) and listed in the anomaly
+     marker (incident 2026-12-05).
   7. Apply demotions first (frees SSD bytes). Demotions and displacements
      are skipped when an instance poll failed: the scores would miss that
      instance's upload and its symlinks would be missing from the layouts.
   6b. Find live symlinks into the SSD whose link->bulk mapping is lost
      (anomaly). Their torrents are quarantined for the rest of the tick
      (never promoted, demoted or displaced) and the anomaly marker + a
-     rate-limited error line report them (see `anomaly`).
+     rate-limited error line report them (see `anomaly`), together with the
+     refused reclaims, once demotions/displacements have run.
   7b. Reclaim SSD dirs that are neither hot nor referenced by a live symlink.
-     Steps 6, 6b (marker update) and 7b are skipped if any instance poll
+     Steps 6, the marker update and 7b are skipped if any instance poll
      failed (the live set would be partial).
   8. Recompute available headroom.
   9. Apply promotions within headroom (greedy by hotness, capped by
@@ -62,7 +71,7 @@ from dataclasses import dataclass, field
 import structlog
 
 from . import recovery
-from .anomaly import AnomalyReporter, find_unmapped_links
+from .anomaly import AnomalyReporter, Refusal, RefusalLog, find_unmapped_links
 from .config import Config, InstanceConfig
 from .hotness import HotnessScore
 from .hotness import score as score_history
@@ -70,6 +79,7 @@ from .mover import bulk_targets_of, demote, promote, retarget_to_bulk
 from .qbit_client import QbitClient
 from .reconcile import reconcile_startup
 from .resolver import LogicalTorrent, ResolvedTorrent, aggregate, resolve, ssd_links
+from .safety import ReclaimRefused, check_reclaim
 from .selector import (
     TorrentCandidate,
     select_demotions,
@@ -97,6 +107,7 @@ class DaemonRuntime:
     anomaly: AnomalyReporter = field(
         default_factory=lambda: AnomalyReporter(log_interval_sec=3600)
     )
+    refusals: RefusalLog = field(default_factory=lambda: RefusalLog(log_interval_sec=3600))
     # Set on SIGTERM/SIGINT. Long copies run in a worker thread that the
     # event loop cannot cancel; they poll this between chunks so shutdown
     # completes within Docker's stop timeout and keeps the partial file.
@@ -105,7 +116,10 @@ class DaemonRuntime:
 
     @classmethod
     def for_config(cls, config: Config) -> DaemonRuntime:
-        return cls(anomaly=AnomalyReporter(log_interval_sec=config.anomaly_log_interval_sec))
+        return cls(
+            anomaly=AnomalyReporter(log_interval_sec=config.anomaly_log_interval_sec),
+            refusals=RefusalLog(log_interval_sec=config.anomaly_log_interval_sec),
+        )
 
 
 def _heartbeat(config: Config, now_ts: int) -> None:
@@ -164,7 +178,7 @@ async def _collect_instance(
     instance: InstanceConfig,
     config: Config,
     hot_bulk_maps: dict[str, dict[str, str]],
-) -> tuple[list[tuple[str, int, int]], list[ResolvedTorrent], dict[str, set[str]]]:
+) -> tuple[list[tuple[str, int, int]], list[ResolvedTorrent], dict[str, set[str]], set[str]]:
     """Poll one qB instance.
 
     Returns:
@@ -175,6 +189,11 @@ async def _collect_instance(
         resolve into the SSD cache (whether or not their bulk origin could be
         recovered). Used to protect referenced cache dirs from orphan
         reclamation and to detect links whose mapping is lost.
+      - live: every infohash qB returned, *whether or not it resolved*. This,
+        not the resolved set, decides what is an orphan: a torrent that
+        ``resolve()`` skips for a tick (link rewritten by an import script,
+        file missing, unmanaged target…) is still alive and still seeding
+        from its SSD copy (incident 2026-12-05).
 
     `hot_bulk_maps[infohash]` is the persisted {link_path: bulk_path} map for
     torrents already promoted to SSD; passed through to resolve() so that the
@@ -183,6 +202,7 @@ async def _collect_instance(
     snapshots: list[tuple[str, int, int]] = []
     resolved_list: list[ResolvedTorrent] = []
     into_ssd: dict[str, set[str]] = {}
+    live: set[str] = set()
     async with QbitClient(
         name=instance.name,
         url=instance.url,
@@ -192,6 +212,7 @@ async def _collect_instance(
         torrents = await client.torrents()
         for t in torrents:
             snapshots.append((t.hash, t.uploaded_session, t.upspeed))
+            live.add(t.hash)
             files = await client.torrent_files(t.hash)
             r = resolve(
                 instance=instance.name,
@@ -212,7 +233,7 @@ async def _collect_instance(
             )
             if links:
                 into_ssd.setdefault(t.hash, set()).update(str(link) for link in links)
-    return snapshots, resolved_list, into_ssd
+    return snapshots, resolved_list, into_ssd, live
 
 
 def _aggregate_score(
@@ -319,6 +340,14 @@ def _bulk_targets_for(config: Config, store: StateStore, infohash: str) -> dict[
     return {}
 
 
+def _record_refusal(
+    refused: dict[str, Refusal] | None, context: str, exc: ReclaimRefused
+) -> None:
+    """Collect a refused reclaim for the tick to log and put in the marker."""
+    if refused is not None:
+        refused[exc.infohash] = Refusal(context=context, problems=tuple(exc.problems))
+
+
 def _demote_logical(config: Config, store: StateStore, lt: LogicalTorrent) -> int:
     """Demote ``lt``, also retargeting persisted links its live layouts miss."""
     return demote(
@@ -329,21 +358,33 @@ def _demote_logical(config: Config, store: StateStore, lt: LogicalTorrent) -> in
 
 
 def _cleanup_orphans(
-    live_infohashes: set[str], config: Config, store: StateStore
+    live_infohashes: set[str],
+    ssd_referenced: set[str],
+    config: Config,
+    store: StateStore,
+    refused: dict[str, Refusal] | None = None,
 ) -> int:
     """Drop SSD content + tier row for hot infohashes no longer in any qB instance.
 
-    Before removing the SSD copy we retarget the torrent's symlinks back to
-    bulk (from the DB row, falling back to the sidecar). If the torrent was
-    only *temporarily* absent — e.g. qB answered the poll while still loading
-    fastresume and returned a partial list — this reclaim is wrong, but with
-    the links already pointing at the canonical bulk files the worst case
-    degrades to a cache miss instead of dangling links plus a lost mapping
-    (issue #5).
+    An infohash is an orphan only if it is absent from *every* instance's
+    torrent list (``live_infohashes``, the raw qB snapshots — never the
+    resolved subset) and no live symlink resolves into its SSD dir
+    (``ssd_referenced``). The caller must only run this with a complete poll.
+
+    Before removing the SSD copy we verify that every bulk file it stands
+    for is a regular file of the same size (:func:`safety.check_reclaim`)
+    and retarget the torrent's symlinks back to bulk (from the DB row,
+    falling back to the sidecar). If the torrent was only *temporarily*
+    absent — e.g. qB answered the poll while still loading fastresume and
+    returned a partial list — this reclaim is wrong, but with the links
+    already pointing at the canonical bulk files the worst case degrades to
+    a cache miss instead of dangling links plus a lost mapping (issue #5).
+    A failed check refuses the reclaim (recorded in ``refused``): nothing
+    is retargeted, deleted or dropped from the DB.
     """
     freed_count = 0
     for ih in store.hot_infohashes():
-        if ih in live_infohashes:
+        if ih in live_infohashes or ih in ssd_referenced:
             continue
         ssd_dir = config.ssd_cache_dir / ih
         bulk_targets = _bulk_targets_for(config, store, ih)
@@ -354,9 +395,18 @@ def _cleanup_orphans(
             retargetable_links=len(bulk_targets),
             dry_run=config.dry_run,
         )
+        problems = check_reclaim(ssd_dir, bulk_targets, config.ssd_cache_dir)
+        try:
+            if problems:
+                raise ReclaimRefused(ih, problems)
+            if not config.dry_run and bulk_targets:
+                retarget_to_bulk(
+                    ih, bulk_targets, ssd_cache_dir=config.ssd_cache_dir, dry_run=False
+                )
+        except ReclaimRefused as exc:
+            _record_refusal(refused, "orphan", exc)
+            continue
         if not config.dry_run:
-            if bulk_targets:
-                retarget_to_bulk(ih, bulk_targets, dry_run=False)
             remove_tree(ssd_dir)
             store.delete_tier(infohash=ih)
         freed_count += 1
@@ -369,6 +419,7 @@ def _cleanup_fs_orphans(
     ssd_referenced: set[str],
     live_infohashes: set[str] | None = None,
     now_ts: int | None = None,
+    refused: dict[str, Refusal] | None = None,
 ) -> int:
     """Reclaim `<ssd_cache_dir>/<infohash>/` dirs that nothing uses.
 
@@ -386,6 +437,12 @@ def _cleanup_fs_orphans(
     promotion resumes the partial copy instead of starting over. (Before
     this, a restart mid-copy meant: reclaim the fragment, copy from zero,
     get killed again — forever, for a 20 GB file.)
+
+    Like every reclaim, the dir is only removed if
+    :func:`safety.check_reclaim` passes against the mapping found in the
+    sidecar (or the promotion intent): a payload file with no verifiable
+    bulk copy — including one with no mapping at all — is never deleted.
+    The refusal is recorded in ``refused``.
     """
     in_use = set(store.hot_infohashes()) | ssd_referenced
     live = live_infohashes or set()
@@ -414,7 +471,11 @@ def _cleanup_fs_orphans(
         # into this dir (e.g. a sibling reclaim that lost the DB row first),
         # which it heals instead of leaving broken. See issue #5.
         meta = recovery.read_meta(config.ssd_cache_dir, infohash)
-        bulk_targets = meta.bulk_targets if meta is not None else {}
+        bulk_targets = (
+            meta.bulk_targets
+            if meta is not None
+            else recovery.read_promotion_intent_targets(config.ssd_cache_dir, infohash)
+        )
         log.info(
             "orphan.fs_reclaim",
             infohash=infohash,
@@ -423,9 +484,18 @@ def _cleanup_fs_orphans(
             retargetable_links=len(bulk_targets),
             dry_run=config.dry_run,
         )
+        problems = check_reclaim(ssd_dir, bulk_targets, config.ssd_cache_dir)
+        try:
+            if problems:
+                raise ReclaimRefused(infohash, problems)
+            if not config.dry_run and bulk_targets:
+                retarget_to_bulk(
+                    infohash, bulk_targets, ssd_cache_dir=config.ssd_cache_dir, dry_run=False
+                )
+        except ReclaimRefused as exc:
+            _record_refusal(refused, "fs_orphan", exc)
+            continue
         if not config.dry_run:
-            if bulk_targets:
-                retarget_to_bulk(infohash, bulk_targets, dry_run=False)
             remove_tree(ssd_dir)
         reclaimed += 1
     return reclaimed
@@ -474,13 +544,16 @@ async def _tick(
 
     all_resolved: list[ResolvedTorrent] = []
     into_ssd: dict[str, set[str]] = {}
+    live: set[str] = set()
+    refused: dict[str, Refusal] = {}
     poll_ok = True
     for instance, result in zip(config.instances, instance_results, strict=True):
         if isinstance(result, BaseException):
             log.error("instance.poll_failed", instance=instance.name, error=str(result))
             poll_ok = False
             continue
-        snapshots, resolved_list, refs = result
+        snapshots, resolved_list, refs, instance_live = result
+        live |= instance_live
         for ih, links in refs.items():
             into_ssd.setdefault(ih, set()).update(links)
         for infohash, uploaded, upspeed in snapshots:
@@ -521,13 +594,14 @@ async def _tick(
     )
     _bootstrap_tier(candidates, logical, store, now_ts=now)
 
-    # 6. Cleanup orphans (hot tier but no live torrent) — only when every
-    #    instance polled cleanly. With a down instance, `logical` omits its
-    #    torrents, which would make us drop the SSD copy of content that is
-    #    still being seeded there.
+    # 6. Cleanup orphans (hot tier but absent from every qB instance) — only
+    #    when every instance polled cleanly: with a down instance the live set
+    #    misses its torrents, which would make us drop the SSD copy of content
+    #    still being seeded there. "Live" is what qB returned, NOT what
+    #    resolved: an unresolved torrent is still seeding from the SSD.
     if poll_ok:
         orphans_dropped = await asyncio.to_thread(
-            _cleanup_orphans, set(logical.keys()), config, store
+            _cleanup_orphans, live, set(into_ssd), config, store, refused
         )
         if orphans_dropped:
             log.info("tick.orphans_cleaned", count=orphans_dropped)
@@ -538,14 +612,7 @@ async def _tick(
         find_unmapped_links, config.ssd_cache_dir, store, into_ssd
     )
     quarantined = set(unmapped)
-    if poll_ok:
-        rt.anomaly.report(config.ssd_cache_dir, unmapped, now_ts=now, dry_run=config.dry_run)
     active = [c for c in candidates if c.infohash not in quarantined]
-    untracked = (
-        await asyncio.to_thread(_untracked_ssd_bytes, config, store, quarantined)
-        if quarantined
-        else 0
-    )
 
     # 7. Demote first — only with a complete poll. With an instance down,
     #    its torrents' scores lose that instance's upload (spurious
@@ -564,6 +631,9 @@ async def _tick(
         lt = logical[c.infohash]
         try:
             await asyncio.to_thread(_demote_logical, config, store, lt)
+        except ReclaimRefused as exc:
+            _record_refusal(refused, "demote", exc)
+            continue
         except Exception:
             log.exception("demote.failed", infohash=c.infohash)
             continue
@@ -577,12 +647,19 @@ async def _tick(
     #     and risk reclaiming a dir its torrents still use.
     if poll_ok:
         reclaimed = await asyncio.to_thread(
-            _cleanup_fs_orphans, config, store, set(into_ssd), set(logical), now
+            _cleanup_fs_orphans, config, store, set(into_ssd), live, now, refused
         )
         if reclaimed:
             log.info("tick.fs_orphans_reclaimed", count=reclaimed)
     else:
         log.warning("tick.skip_demote_and_reclaim_poll_incomplete")
+
+    # SSD bytes the DB does not account for (quarantined torrents, refused
+    # filesystem orphans) still count against the quota.
+    at_risk = quarantined | set(refused)
+    untracked = (
+        await asyncio.to_thread(_untracked_ssd_bytes, config, store, at_risk) if at_risk else 0
+    )
 
     # 8. Recompute headroom.
     available = await asyncio.to_thread(
@@ -590,10 +667,24 @@ async def _tick(
     )
     log.info("tick.headroom_bytes", bytes=available, untracked_bytes=untracked)
 
-    if quarantined and config.suspend_promotions_on_anomaly:
+    def report_anomalies() -> None:
+        # Marker + rate-limited error lines for lost mappings and for SSD
+        # dirs we refused to reclaim (the SSD may hold the only copy). Only
+        # with a complete poll: a partial view would clear a real anomaly.
+        rt.refusals.report(refused, now_ts=now)
+        if poll_ok:
+            rt.anomaly.report(
+                config.ssd_cache_dir, unmapped, now_ts=now, dry_run=config.dry_run,
+                refused=refused,
+            )
+
+    if (quarantined or refused) and config.suspend_promotions_on_anomaly:
         # Fail-safe opt-in: while any mapping is lost, don't add anything new
         # to the SSD. Demotions above still ran (they only free space).
-        log.warning("tick.promotions_suspended_anomaly", torrents=len(quarantined))
+        report_anomalies()
+        log.warning(
+            "tick.promotions_suspended_anomaly", torrents=len(quarantined), refused=len(refused)
+        )
         await asyncio.to_thread(_heartbeat, config, int(time.time()))
         return
 
@@ -626,11 +717,15 @@ async def _tick(
         lt = logical[c.infohash]
         try:
             await asyncio.to_thread(_demote_logical, config, store, lt)
+        except ReclaimRefused as exc:
+            _record_refusal(refused, "displace", exc)
+            continue
         except Exception:
             log.exception("displace.failed", infohash=c.infohash)
             continue
         if not config.dry_run:
             store.set_tier(infohash=c.infohash, tier="cold", since_ts=now, ssd_bytes=0)
+    report_anomalies()
     if displacements:
         log.info("tick.displaced", count=len(displacements))
         available = await asyncio.to_thread(
