@@ -271,8 +271,13 @@ async def test_tick_cleans_up_orphan_hot_tier(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A hot tier row whose infohash no longer exists in any qB is cleaned up:
-    SSD content removed, tier row dropped."""
+    SSD content removed, tier row dropped — provided its bulk copy checks out.
+    (Without a verifiable bulk copy the reclaim is refused: see
+    test_safety_reclaim.py.)"""
     bulk_root, ssd = make_dirs(tmp_path)
+    bulk = bulk_root / "storage" / "Films" / "ORPHAN" / "stale.mkv"
+    bulk.parent.mkdir(parents=True)
+    bulk.write_bytes(b"garbage")
 
     # Empty qB.
     data: dict[str, dict[str, Any]] = {"qb1": {"torrents": [], "files": {}}}
@@ -287,7 +292,9 @@ async def test_tick_cleans_up_orphan_hot_tier(
         orphan_dir = ssd / "ORPHAN"
         orphan_dir.mkdir()
         (orphan_dir / "stale.mkv").write_bytes(b"garbage")
-        store.set_tier(infohash="ORPHAN", tier="hot", since_ts=1, ssd_bytes=999)
+        link = bulk_root / "storage" / "torrents" / "rel-Orphan" / "stale.mkv"
+        store.set_tier(infohash="ORPHAN", tier="hot", since_ts=1, ssd_bytes=999,
+                       bulk_targets={str(link): str(bulk)})
 
         await _tick(config, store)
 
@@ -447,7 +454,10 @@ async def test_tick_reclaims_unreferenced_fs_orphan(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """An SSD cache dir that is neither hot in the DB nor referenced by any
-    live qB symlink (e.g. a demote that crashed before the rm) is reclaimed."""
+    live qB symlink (e.g. a demote that crashed before the rm) is reclaimed
+    when its sidecar maps every payload file to a verified bulk copy. A dir
+    whose payload has no mapping at all is kept (and flagged): nothing proves
+    the SSD is not its only copy."""
     bulk_root, ssd = make_dirs(tmp_path)
 
     data: dict[str, dict[str, Any]] = {"qb1": {"torrents": [], "files": {}}}
@@ -458,15 +468,27 @@ async def test_tick_reclaims_unreferenced_fs_orphan(
 
     store = StateStore(config.state_db)
     try:
-        # Orphan SSD dir with content, no DB row, no live torrent references it.
+        # Orphan SSD dir with content + sidecar, no DB row, no live torrent.
         orphan = ssd / "FSORPHAN"
         orphan.mkdir()
         (orphan / "movie.mkv").write_bytes(b"x" * 100)
+        bulk = bulk_root / "storage" / "Films" / "movie.mkv"
+        bulk.parent.mkdir(parents=True)
+        bulk.write_bytes(b"x" * 100)
+        link = bulk_root / "storage" / "torrents" / "rel" / "movie.mkv"
+        recovery.write_meta(ssd, infohash="FSORPHAN", since_ts=1, ssd_bytes=100,
+                            bulk_targets={str(link): str(bulk)})
+        # Same, but no mapping anywhere.
+        unmapped = ssd / "NOMAP"
+        unmapped.mkdir()
+        (unmapped / "movie.mkv").write_bytes(b"y" * 100)
 
         await _tick(config, store)
 
         assert not orphan.exists()
-        assert recovery.has_anomaly(ssd) is False
+        assert (unmapped / "movie.mkv").read_bytes() == b"y" * 100
+        marker = recovery.read_anomaly(ssd)
+        assert marker is not None and "NOMAP\tfs_orphan\tssd_file_without_mapping" in marker
     finally:
         store.close()
 
@@ -477,7 +499,10 @@ async def test_tick_flags_then_clears_anomaly_for_unmapped_live_symlink(
     """A live torrent whose symlink resolves into the SSD but whose mapping is
     lost (no sidecar, no DB row) is an unrecoverable anomaly: the marker is
     set. It is NOT reclaimed (a live symlink points into it). When the torrent
-    later disappears, the dir is reclaimed and the marker clears."""
+    later disappears the dir is still NOT reclaimed — no mapping means no
+    verified bulk copy, so the SSD may be the only copy — and the marker now
+    reports a refused reclaim. Once an operator deals with the dir, the
+    marker clears."""
     bulk_root, ssd = make_dirs(tmp_path)
     storage = bulk_root / "storage"
 
@@ -521,8 +546,15 @@ async def test_tick_flags_then_clears_anomaly_for_unmapped_live_symlink(
         )
         await _tick(config, store)
 
-        # Now reclaimed and the marker cleared.
-        assert not (ssd / "HASHLOST").exists()
+        # Still there, now flagged as a refused reclaim.
+        assert ssd_file.read_bytes() == b"x" * 100
+        marker = recovery.read_anomaly(ssd)
+        assert marker is not None and "NOT reclaimed" in marker
+        assert "HASHLOST\tfs_orphan\tssd_file_without_mapping" in marker
+
+        # Operator removes it by hand → marker clears on the next tick.
+        ssd_file.unlink()
+        await _tick(config, store)
         assert recovery.has_anomaly(ssd) is False
     finally:
         store.close()

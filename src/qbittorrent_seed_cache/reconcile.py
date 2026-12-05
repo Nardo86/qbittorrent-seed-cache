@@ -41,6 +41,7 @@ import structlog
 from . import recovery
 from .config import Config
 from .mover import retarget_to_bulk
+from .safety import ReclaimRefused
 from .state import StateStore
 
 log = structlog.get_logger(__name__)
@@ -53,6 +54,7 @@ class ReconcileReport:
     redemoted: int = 0         # hot rows whose SSD dir vanished, demoted (case B)
     dropped: int = 0           # unrepairable hot rows dropped (no bulk_targets)
     deferred: int = 0          # unmapped SSD dirs left for the tick to judge
+    refused: int = 0           # case B retargets refused as unsafe (row kept)
 
 
 def _rebuild_from_sidecar(
@@ -141,7 +143,22 @@ def reconcile(config: Config, store: StateStore) -> ReconcileReport:
             report.dropped += 1
             continue
         log.warning("reconcile.demote_missing_ssd", infohash=infohash, ssd_dir=str(ssd_dir))
-        retarget_to_bulk(infohash, tier.bulk_targets, dry_run=dry_run)
+        try:
+            retarget_to_bulk(
+                infohash, tier.bulk_targets, ssd_cache_dir=ssd_cache_dir, dry_run=dry_run
+            )
+        except ReclaimRefused as exc:
+            # E.g. the persisted "bulk" is itself a symlink into the SSD: the
+            # retarget would leave the link dangling into the cache. Keep the
+            # row (the mapping is evidence for an operator); the tick will
+            # refuse to reclaim it too and raise the anomaly marker.
+            log.error(
+                "reconcile.retarget_refused",
+                infohash=infohash,
+                problems=[p.describe() for p in exc.problems],
+            )
+            report.refused += 1
+            continue
         if not dry_run:
             store.delete_tier(infohash=infohash)
         report.redemoted += 1
@@ -159,6 +176,7 @@ def reconcile_startup(config: Config, store: StateStore) -> ReconcileReport:
         redemoted=report.redemoted,
         dropped=report.dropped,
         deferred=report.deferred,
+        refused=report.refused,
         dry_run=config.dry_run,
     )
     return report

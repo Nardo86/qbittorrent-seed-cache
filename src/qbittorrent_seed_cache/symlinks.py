@@ -15,17 +15,109 @@ import threading
 from collections.abc import Callable
 from pathlib import Path
 
+MAX_SYMLINK_HOPS = 40  # Linux's MAXSYMLINKS
 
-def atomic_retarget(link: Path, new_target: Path) -> None:
+
+class SymlinkLoop(OSError):
+    """Resolving a path hit a symlink cycle (or more than MAX_SYMLINK_HOPS links)."""
+
+
+class UnsafeRetarget(ValueError):
+    """A retarget would create a cycle or a link that resolves into a forbidden tree."""
+
+
+def resolve_path(path: Path, *, override: dict[Path, Path] | None = None) -> Path:
+    """Fully resolve ``path`` through every symlink, like ``realpath(strict=False)``.
+
+    Two differences from :func:`os.path.realpath`:
+
+    * ``override`` maps a (parent-resolved) symlink path to the target it
+      *would* have — so we can ask "where would this link resolve, and would
+      it loop, if we retargeted it?" before touching the filesystem;
+    * a cycle raises :class:`SymlinkLoop` instead of returning a partial path.
+
+    Missing components are fine (the rest is appended lexically), exactly
+    as with a dangling symlink.
+    """
+    overrides = override or {}
+    start = Path(path) if Path(path).is_absolute() else Path.cwd() / path
+    pending = list(reversed(start.parts))
+    current = Path(pending.pop())  # the root, "/"
+    hops = 0
+    while pending:
+        part = pending.pop()
+        if part in ("", "."):
+            continue
+        if part == "..":
+            current = current.parent
+            continue
+        candidate = current / part
+        if candidate in overrides:
+            target: Path | None = overrides[candidate]
+        elif os.path.islink(candidate):
+            target = Path(os.readlink(candidate))
+        else:
+            target = None
+        if target is None:
+            current = candidate
+            continue
+        hops += 1
+        if hops > MAX_SYMLINK_HOPS:
+            raise SymlinkLoop(f"symlink loop resolving {path}")
+        if target.is_absolute():
+            current = Path(target.anchor)
+            pending.extend(reversed(target.parts[1:]))
+        else:
+            pending.extend(reversed(target.parts))
+    return current
+
+
+def _resolves_under(p: Path, root: Path) -> bool:
+    try:
+        p.relative_to(root)
+    except ValueError:
+        return False
+    return True
+
+
+def check_retarget(link: Path, new_target: Path, *, forbid_under: Path | None = None) -> str | None:
+    """Why pointing ``link`` at ``new_target`` would be unsafe, or ``None``.
+
+    Unsafe means: the new link would be part of a symlink cycle, or would
+    resolve — directly or through other links — inside ``forbid_under``
+    (e.g. the SSD cache we are about to free, when retargeting "to bulk").
+    """
+    key = Path(os.path.realpath(link.parent)) / link.name
+    try:
+        resolved = resolve_path(key, override={key: new_target})
+    except SymlinkLoop:
+        return "symlink_cycle"
+    if forbid_under is not None:
+        root = Path(os.path.realpath(forbid_under))
+        if _resolves_under(resolved, root) or _resolves_under(resolved, forbid_under):
+            return "resolves_into_ssd"
+    return None
+
+
+def atomic_retarget(
+    link: Path, new_target: Path, *, forbid_under: Path | None = None
+) -> None:
     """Atomically point `link` to `new_target` via tmp + rename.
 
     `link` must already exist and be a symlink. We create a sibling symlink
     with a temporary name and `os.replace()` it over `link`. On POSIX this
     is atomic — readers either see the old or the new symlink, never a
     missing entry.
+
+    Refuses (:class:`UnsafeRetarget`, nothing changed) a retarget that would
+    create a symlink cycle or, when ``forbid_under`` is given, a link that
+    resolves — even through other links — inside that tree.
     """
     if not link.is_symlink():
         raise ValueError(f"{link} is not a symlink (refusing to clobber a real file)")
+    reason = check_retarget(link, new_target, forbid_under=forbid_under)
+    if reason is not None:
+        raise UnsafeRetarget(f"refusing to point {link} at {new_target}: {reason}")
 
     tmp = link.with_name(f".{link.name}.qbsc-tmp-{os.getpid()}")
     if tmp.exists() or tmp.is_symlink():

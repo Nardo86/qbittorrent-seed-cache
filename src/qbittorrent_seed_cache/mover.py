@@ -24,6 +24,9 @@ state from which the filesystem alone can be reconciled (see
 :mod:`qbittorrent_seed_cache.recovery`).
 
 Hot → Cold (`demote`):
+  0. Verify (``safety.check_reclaim``) that every bulk file is a regular
+     file, outside the SSD, with the size of its SSD copy, and that every
+     retarget is safe. Any failure → ``ReclaimRefused``, nothing touched.
   1. Retarget every layout's symlink to a relative path into the bulk
      filesystem — plus any *persisted* link (DB row / sidecar) that the
      live layouts do not cover but that still points into this SSD dir
@@ -45,7 +48,8 @@ from pathlib import Path
 import structlog
 
 from . import recovery
-from .symlinks import atomic_retarget, relative_target, remove_tree, safe_copy
+from .safety import RETARGET_UNSAFE, Problem, ReclaimRefused, check_reclaim
+from .symlinks import atomic_retarget, check_retarget, relative_target, remove_tree, safe_copy
 
 log = structlog.get_logger(__name__)
 
@@ -102,8 +106,40 @@ def bulk_targets_of(layouts: Iterable[TorrentLayout]) -> dict[str, str]:
     return {str(layout.link): str(layout.bulk_target) for layout in layouts}
 
 
+def _plan_bulk_retargets(
+    infohash: str, bulk_targets: dict[str, str], ssd_cache_dir: Path
+) -> list[tuple[Path, Path, str]]:
+    """``[(link, relative bulk target, bulk)]`` for every link to retarget.
+
+    Validates *all* of them before any is touched: a retarget that would
+    resolve (even through other links) inside ``ssd_cache_dir`` or create a
+    cycle makes the whole batch fail with :class:`ReclaimRefused`.
+    """
+    plan: list[tuple[Path, Path, str]] = []
+    problems: list[Problem] = []
+    for link_str, bulk_str in sorted(bulk_targets.items()):
+        link = Path(link_str)
+        if not link.is_symlink():
+            continue
+        rel = relative_target(link.parent, Path(bulk_str))
+        reason = check_retarget(link, rel, forbid_under=ssd_cache_dir)
+        if reason is not None:
+            problems.append(
+                Problem(reason=RETARGET_UNSAFE, link=link_str, bulk=bulk_str, detail=reason)
+            )
+            continue
+        plan.append((link, rel, bulk_str))
+    if problems:
+        raise ReclaimRefused(infohash, problems)
+    return plan
+
+
 def retarget_to_bulk(
-    infohash: str, bulk_targets: dict[str, str], *, dry_run: bool = False
+    infohash: str,
+    bulk_targets: dict[str, str],
+    *,
+    ssd_cache_dir: Path,
+    dry_run: bool = False,
 ) -> int:
     """Point each link in ``bulk_targets`` back at its relative bulk file.
 
@@ -112,24 +148,25 @@ def retarget_to_bulk(
     on-disk sidecar), not live qB layouts. Returns the number of links
     retargeted. Links that are no longer symlinks (replaced by a real file,
     or already gone) are skipped — there is nothing safe to do with them.
+
+    All-or-nothing: if any link would end up resolving inside
+    ``ssd_cache_dir`` (e.g. its "bulk" is itself a symlink into the SSD) or
+    in a symlink cycle, :class:`ReclaimRefused` is raised and no link is
+    changed. Callers that go on to delete the SSD dir must also run
+    :func:`~qbittorrent_seed_cache.safety.check_reclaim` first.
     """
-    fixed = 0
-    for link_str, bulk_str in bulk_targets.items():
-        link = Path(link_str)
-        if not link.is_symlink():
-            continue
-        rel = relative_target(link.parent, Path(bulk_str))
+    plan = _plan_bulk_retargets(infohash, bulk_targets, ssd_cache_dir)
+    for link, rel, bulk_str in plan:
         log.info(
             "retarget_to_bulk",
             infohash=infohash,
-            link=link_str,
+            link=str(link),
             bulk=bulk_str,
             dry_run=dry_run,
         )
         if not dry_run:
-            atomic_retarget(link, rel)
-        fixed += 1
-    return fixed
+            atomic_retarget(link, rel, forbid_under=ssd_cache_dir)
+    return len(plan)
 
 
 def promote(
@@ -157,7 +194,12 @@ def promote(
     # ssd_cache_dir is the parent of the <infohash> dir.
     ssd_cache_dir = _ssd_root(layouts[0]).parent
     if not dry_run:
-        recovery.write_promotion_intent(ssd_cache_dir, infohash=infohash, started_ts=now_ts)
+        recovery.write_promotion_intent(
+            ssd_cache_dir,
+            infohash=infohash,
+            started_ts=now_ts,
+            bulk_targets=bulk_targets_of(layouts),
+        )
 
     # Group by SSD destination to dedup copies across instances sharing the
     # same infohash.
@@ -247,10 +289,38 @@ def demote(
     into this torrent's SSD dir are retargeted too before the ``rm``:
     otherwise removing the dir would leave them dangling with their mapping
     gone (the tier row is reset to cold right after).
+
+    Before touching anything the SSD dir and every bulk file are checked
+    (:func:`~qbittorrent_seed_cache.safety.check_reclaim`) and every
+    retarget is validated; on any failure :class:`ReclaimRefused` is raised
+    and nothing — no link, no SSD file — is changed.
     """
     if not layouts:
         return 0
     infohash = _check_single_infohash(layouts)
+    ssd_root = _ssd_root(layouts[0])
+    ssd_cache_dir = ssd_root.parent
+
+    covered = {str(layout.link) for layout in layouts}
+    extras: dict[str, str] = {}
+    for link_str, bulk_str in (extra_bulk_targets or {}).items():
+        link = Path(link_str)
+        if link_str in covered or not link.is_symlink():
+            continue
+        if not _resolves_under(link, ssd_root):
+            continue
+        extras[link_str] = bulk_str
+
+    # Everything we know about where the bulk copies are: the live layouts
+    # plus the whole persisted map. All of it must check out.
+    known = dict(extra_bulk_targets or {})
+    known.update(bulk_targets_of(layouts))
+    problems = check_reclaim(ssd_root, known, ssd_cache_dir)
+    if problems:
+        raise ReclaimRefused(infohash, problems)
+    retargets = {str(layout.link): str(layout.bulk_target) for layout in layouts}
+    retargets.update(extras)
+    plan = _plan_bulk_retargets(infohash, retargets, ssd_cache_dir)
 
     freed = 0
     # Sum the unique SSD bytes (one copy per (infohash, rel file)).
@@ -262,36 +332,18 @@ def demote(
         if layout.ssd_target.exists():
             freed += layout.ssd_target.stat().st_size
 
-    for layout in layouts:
-        rel = relative_target(layout.link.parent, layout.bulk_target)
+    instance_of = {str(layout.link): layout.instance for layout in layouts}
+    for link, rel, bulk_str in plan:
         log.info(
-            "demote.retarget",
-            instance=layout.instance,
+            "demote.retarget" if str(link) in instance_of else "demote.retarget_extra",
+            instance=instance_of.get(str(link)),
             infohash=infohash,
-            link=str(layout.link),
-            bulk=str(layout.bulk_target),
-            dry_run=dry_run,
-        )
-        if not dry_run:
-            atomic_retarget(layout.link, rel)
-
-    ssd_root = _ssd_root(layouts[0])
-    covered = {str(layout.link) for layout in layouts}
-    for link_str, bulk_str in (extra_bulk_targets or {}).items():
-        link = Path(link_str)
-        if link_str in covered or not link.is_symlink():
-            continue
-        if not _resolves_under(link, ssd_root):
-            continue
-        log.info(
-            "demote.retarget_extra",
-            infohash=infohash,
-            link=link_str,
+            link=str(link),
             bulk=bulk_str,
             dry_run=dry_run,
         )
         if not dry_run:
-            atomic_retarget(link, relative_target(link.parent, Path(bulk_str)))
+            atomic_retarget(link, rel, forbid_under=ssd_cache_dir)
 
     log.info("demote.rm_ssd", infohash=infohash, ssd_root=str(ssd_root), bytes=freed, dry_run=dry_run)
     if not dry_run:
