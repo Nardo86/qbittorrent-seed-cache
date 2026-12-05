@@ -60,6 +60,14 @@ The SSD cache is disposable, but the `link → bulk file` mapping is not. It is 
 
 See [State durability & recovery](docs/architecture.md#state-durability--recovery).
 
+### The bulk file must be a real file
+
+Everything above assumes that each SSD file is a **copy** of a real file in the bulk filesystem — the SSD is disposable. So:
+
+- **Never import into the media library from `torrents/` with a symlink or hardlink while the torrent is hot** (e.g. a Sonarr/Radarr *Manual Import* or a hardlink-enabled import of a torrent cached on the SSD): `torrents/<release>/X.mkv` is then a symlink into the SSD, so the library entry ends up as a link into the SSD and the SSD holds the only copy. Copy the real bytes instead (`cp -L`), then rescan.
+- `tools/post-import.sh` refuses a library file that is a symlink (it would also have rewritten the torrent link relative to the *arr container's view).
+- As a last line of defence the daemon checks every bulk file (regular file, not a symlink, outside the SSD, same size as the SSD copy) before it retargets a link or deletes an SSD dir. If anything is off it refuses, keeps the SSD copy, logs `ssd.reclaim_refused` at error level and lists it in the anomaly marker. See [the safety check](docs/architecture.md#the-bulk-must-be-a-real-file-pre-reclaim-safety-check).
+
 ### Healthcheck
 
 The image's healthcheck is a **liveness** check: it fails only if the SSD dir is missing/unwritable or the daemon's heartbeat (`.qbsc-heartbeat`, refreshed every tick and during long copies) is stale. A data anomaly is printed in the health output (`docker inspect --format '{{json .State.Health}}' seed-cache`) but does **not** make the container unhealthy, because a restart cannot fix it — with an `autoheal`-style sidecar it used to cause a kill/restart loop that also killed every in-flight promotion. Set `QBSC_HEALTHCHECK_FAIL_ON_ANOMALY=1` to fail on anomalies anyway (only if nothing auto-restarts on unhealthy).
@@ -126,7 +134,7 @@ The state DB keeps the hotness window (`window_days`); rows older than a day are
 
 The [`tools/`](tools/) directory bundles one-shot helpers for the surrounding setup:
 
-- [`post-import.sh`](tools/post-import.sh) — Sonarr/Radarr `Custom Script`: after each import, replaces the file in `torrents/` with a relative symlink to the bulk-fs file. Works with hardlinks enabled (converts them) or with pure Move.
+- [`post-import.sh`](tools/post-import.sh) — Sonarr/Radarr `Custom Script`: after each import, replaces the file in `torrents/` with a relative symlink to the bulk-fs file. Works with hardlinks enabled (converts them) or with pure Move. Refuses (exit 1, nothing touched) when the imported library file is itself a symlink.
 - [`register-custom-script.sh`](tools/register-custom-script.sh) — registers `post-import.sh` in Sonarr+Radarr through the REST API (custom-script config lives in the app's SQLite, not in YAML, so it needs a one-shot HTTP call).
 - [`migrate-hardlinks-to-symlinks.py`](tools/migrate-hardlinks-to-symlinks.py) — one-shot migration: converts existing hardlinks in `torrents/` to relative symlinks. Run once on the backlog before starting the mover.
 
